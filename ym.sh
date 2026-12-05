@@ -55,7 +55,7 @@
 #   GITHUB_TOKEN     可选,提高 GitHub API 限额(未认证为 60 次/小时)
 # =============================================================================
 
-YM_VERSION="1.0.0"
+YM_VERSION="1.0.1"
 SCANNER_REPO="XTLS/RealiTLScanner"
 CHECKER_REPO="V2RaySSR/RealityChecker"
 SCANNER_NAME="RealiTLScanner"
@@ -573,6 +573,19 @@ run_scan_timed() { # run_scan_timed <秒> <rundir> <scanner参数...>
 }
 
 # ---------- RealityChecker 调用 ----------
+# 过滤上游 RealityChecker 自带的广告(PrintAdvertisement 硬编码输出:「五年老机场
+# https://goii.cc/mn (牧牛云)」及其上方分隔块)。原理:广告块固定是「空行/分隔线/
+# 空行/广告行」,用 3 行缓冲:命中广告行时把缓冲里它自带的块一并丢弃,正常内容不受影响。
+filter_ad() {
+    awk '
+        {
+            if ($0 ~ /goii\.cc|牧牛云|五年老机场/) { n = 0; next }
+            n++; buf[n] = $0
+            if (n == 4) { print buf[1]; buf[1] = buf[2]; buf[2] = buf[3]; buf[3] = buf[4]; n = 3 }
+        }
+        END { for (i = 1; i <= n; i++) print buf[i] }
+    '
+}
 run_checker_csv() { # run_checker_csv <normalized.csv> <rundir> ;产出 $rundir/suitable.txt
     local norm="$1" rundir="$2"
     local cdir; cdir=$(tool_dir checker)
@@ -584,7 +597,7 @@ run_checker_csv() { # run_checker_csv <normalized.csv> <rundir> ;产出 $rundir/
         i=$((i + 1))
         report="$rundir/report_$(printf '%02d' "$i").txt"
         info "检测分片 $i/$total ($(($(wc -l < "$chunk") - 1)) 个域名)..."
-        ( cd "$cdir" && timeout 300 "./$CHECKER_NAME" csv "$chunk" ) > "$report" 2>&1
+        ( cd "$cdir" && timeout 300 "./$CHECKER_NAME" csv "$chunk" ) 2>&1 | filter_ad > "$report"
         cat "$report"
         # 从进度行提取"适合"的域名(行尾为"适合"且不含"不适合")
         python3 - "$report" >> "$rundir/suitable.txt" <<'PYEOF'
@@ -612,11 +625,11 @@ PYEOF
 
 run_checker_single() { # run_checker_single <域名>
     local cdir; cdir=$(tool_dir checker)
-    ( cd "$cdir" && "./$CHECKER_NAME" check "$1" )
+    ( cd "$cdir" && "./$CHECKER_NAME" check "$1" ) 2>&1 | filter_ad
 }
 run_checker_batch() { # run_checker_batch <域名...>
     local cdir; cdir=$(tool_dir checker)
-    ( cd "$cdir" && "./$CHECKER_NAME" batch "$@" )
+    ( cd "$cdir" && "./$CHECKER_NAME" batch "$@" ) 2>&1 | filter_ad
 }
 
 # ---------- 结果汇总 ----------
