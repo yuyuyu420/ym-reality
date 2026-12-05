@@ -8,6 +8,7 @@
 |---|---|---|
 | 扫描 | [XTLS/RealiTLScanner](https://github.com/XTLS/RealiTLScanner) | 扫描目标 IP 邻域的 TLS 站点，找出支持 TLS 1.3 + H2 的候选 |
 | 归一化 | ym 内置 | 对齐两个工具之间的 CSV 格式差异、去重（见下文「工作原理」） |
+| 实连验证 | ym 内置 | 逐个候选连回扫出的 IP、同 SNI 实测：验 TLS 1.3 + H2 + 该 IP 出示的证书确实包含该域名；**通配符域名、只是挂在别人证书 SAN 上的域名直接剔除**（明细存 `rejected.txt`，可在设置里关：`VERIFY_SNI=0`） |
 | 检测 | [V2RaySSR/RealityChecker](https://github.com/V2RaySSR/RealityChecker) | 逐个深检：TLS 1.3 / X25519 / H2 / SNI 匹配 / 证书有效期 / CDN / 热门站 / 被墙 / 地理位置 |
 | 推荐 | ym 内置 | 汇总通过全部硬性条件的域名，给出可直接粘贴的 `dest` / `serverNames` 配置片段 |
 
@@ -39,7 +40,7 @@ ym scan 1.2.3.4        # 或者不进菜单，直接对一个 IP 跑完整流水
 
 ```
 ------------------------------------------------------------
-ym v1.0.1 — Reality 最佳目标域名一键查找
+ym v1.0.2 — Reality 最佳目标域名一键查找
   RealiTLScanner: v0.2.3 ✓ 已是最新
   RealityChecker : v2.2.2  ->  🔔 有新版 v2.2.3,去菜单 7 更新
 ------------------------------------------------------------
@@ -82,7 +83,7 @@ ym v1.0.1 — Reality 最佳目标域名一键查找
 
 ### 菜单功能
 
-- **1 一键找域名**：完整流水线（扫描 → 归一化 → 分片检测 → 推荐汇总），结果保存在结果目录（见下）。
+- **1 一键找域名**：完整流水线（扫描 → 归一化 → 实连验证 → 分片检测 → 推荐汇总），结果保存在结果目录（见下）。
 - **2 单域名检测**：只测一个你已知的域名是否适合做 Reality 目标（走 RealityChecker `check`）。
 - **3 对已有 CSV 检测**：你自己跑过 RealiTLScanner 得到的 CSV 直接拖进来；新版/旧版 Scanner 的 CSV 都认，ym 会先归一化再检测。
 - **4 批量域名检测**：手动输入多个域名（空格分隔），走 RealityChecker `batch`。
@@ -125,6 +126,7 @@ ym uninstall                # 卸载 ym 命令（工具与历史结果可选一�
 | `SCAN_SECONDS` | 90 | 单 IP / 域名模式的扫描时长（秒），到时掐停并用已有结果继续 |
 | `CHUNK` | 30 | 检测分片大小（个/片），见下文为什么要分片 |
 | `MAX_DOMAINS` | 300 | 单次最多检测的候选域名数，超出的（离目标更远的）本次跳过，完整候选仍保存在结果目录 |
+| `VERIFY_SNI` | 1 | 同 IP 同 SNI 实连验证开关：1=开（剔除通配符域名与证书不符的挂名域名），0=关（候选直接进 Checker） |
 
 ### 目录与结果文件
 
@@ -140,6 +142,8 @@ ym uninstall                # 卸载 ym 命令（工具与历史结果可选一�
 └── results/<日期>_<目标>/
     ├── scan.csv            # Scanner 原始扫描结果
     ├── normalized.csv      # 归一化后的候选清单
+    ├── verified.csv        # 通过同 IP 同 SNI 实连验证的候选（VERIFY_SNI=1 时）
+    ├── rejected.txt        # 实连验证剔除明细（通配符/证书不符/连不上等，逐条带原因）
     ├── report_01.txt ...   # RealityChecker 每片的完整检测报告
     ├── suitable.txt        # 最终推荐清单（通过全部硬性条件的域名）
     └── summary.txt         # 本次小结

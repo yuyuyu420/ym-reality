@@ -55,7 +55,7 @@
 #   GITHUB_TOKEN     可选,提高 GitHub API 限额(未认证为 60 次/小时)
 # =============================================================================
 
-YM_VERSION="1.0.1"
+YM_VERSION="1.0.2"
 SCANNER_REPO="XTLS/RealiTLScanner"
 CHECKER_REPO="V2RaySSR/RealityChecker"
 SCANNER_NAME="RealiTLScanner"
@@ -88,7 +88,7 @@ err()   { printf '%b\n' "${C_R}$*${C_N}" >&2; }
 hr()    { printf '%s\n' "------------------------------------------------------------"; }
 
 # ---------- 配置(可持久化) ----------
-PORT=443; THREAD=100; TIMEOUT=5; SCAN_SECONDS=90; CHUNK=30; MAX_DOMAINS=300
+PORT=443; THREAD=100; TIMEOUT=5; SCAN_SECONDS=90; CHUNK=30; MAX_DOMAINS=300; VERIFY_SNI=1
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE" 2>/dev/null
 save_config() {
     cat > "$CONFIG_FILE" <<EOF
@@ -98,6 +98,7 @@ TIMEOUT=$TIMEOUT
 SCAN_SECONDS=$SCAN_SECONDS
 CHUNK=$CHUNK
 MAX_DOMAINS=$MAX_DOMAINS
+VERIFY_SNI=$VERIFY_SNI
 EOF
 }
 
@@ -464,9 +465,10 @@ self_install() {
 # 读取的老格式(域名必须在第 3 列):IP,ORIGIN,CERT_DOMAIN,CERT_ISSUER,GEO_CODE
 # 成功时 stdout 只输出去重后的域名数量;失败返回非 0。
 normalize_csv() { # normalize_csv <输入> <输出>
-    python3 - "$1" "$2" <<'PYEOF'
+    python3 - "$1" "$2" "$PORT" <<'PYEOF'
 import csv, sys
 src, dst = sys.argv[1], sys.argv[2]
+defport = sys.argv[3] if len(sys.argv) > 3 else '443'
 try:
     f = open(src, newline='', encoding='utf-8', errors='replace')
 except OSError as e:
@@ -487,11 +489,12 @@ if has_header:
     di = find(header, 'CERT_DOMAIN')
     ii = find(header, 'IP'); oi = find(header, 'ORIGIN')
     si = find(header, 'CERT_ISSUER'); gi = find(header, 'GEO_CODE')
+    pi = find(header, 'PORT')
     if di < 0:  # IP,Port,Domain 三列式
         di = 2 if len(header) >= 3 else -1
     data = rows[1:]
 else:
-    di, ii, oi, si, gi = -1, 0, 1, -1, -1
+    di, ii, oi, si, gi, pi = -1, 0, 1, -1, -1, -1
     data = rows
 
 seen, out = set(), []
@@ -515,13 +518,96 @@ for r in data:
     seen.add(key)
     def col(i):
         return r[i].strip().strip('"') if 0 <= i < len(r) else ''
+    pv = col(pi) if pi >= 0 else ''
+    if not pv.isdigit():
+        pv = defport
     out.append([col(ii) if ii >= 0 else '', col(oi) if oi >= 0 else col(ii) if ii >= 0 else '',
-                dom, col(si) if si >= 0 else '', col(gi) if gi >= 0 else ''])
+                dom, col(si) if si >= 0 else '', col(gi) if gi >= 0 else '', pv])
 with open(dst, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
-    w.writerow(['IP', 'ORIGIN', 'CERT_DOMAIN', 'CERT_ISSUER', 'GEO_CODE'])
+    w.writerow(['IP', 'ORIGIN', 'CERT_DOMAIN', 'CERT_ISSUER', 'GEO_CODE', 'PORT'])
     w.writerows(out)
 print(len(out))
+PYEOF
+}
+
+verify_candidates() { # verify_candidates <rundir> ;读 normalized.csv,产出 verified.csv/rejected.txt/verify_stats.txt,stdout=通过数
+    python3 - "$1/normalized.csv" "$1/verified.csv" "$1/rejected.txt" "$1/verify_stats.txt" <<'PYEOF'
+import csv, socket, ssl, sys
+from concurrent.futures import ThreadPoolExecutor
+src, dst, rejf, statf = sys.argv[1:5]
+rows = list(csv.reader(open(src, newline='', encoding='utf-8', errors='replace')))
+header, data = rows[0], [r for r in rows[1:] if r and any(c.strip() for c in r)]
+
+def san_match(sans, cn, dom):
+    cands = sans or ([cn] if cn else [])
+    dom = dom.lower()
+    for pat in cands:
+        pat = pat.lower()
+        if pat == dom:
+            return True
+        # 证书是通配符没问题(真实域名被它覆盖即可),但候选域名本身是通配符已在前面剔除
+        if pat.startswith('*.') and dom.count('.') == pat.count('.') and dom.split('.', 1)[1] == pat[2:]:
+            return True
+    return False
+
+def check(row):
+    ip = row[0].strip() if len(row) > 0 else ''
+    dom = row[2].strip() if len(row) > 2 else ''
+    port = int(row[5]) if len(row) > 5 and row[5].strip().isdigit() else 443
+    if '*' in dom:
+        return row, f"{dom} ({ip}:{port}) — 通配符域名,Reality 不能用"
+    if '.' not in dom or ' ' in dom or '/' in dom:
+        return row, f"{dom} ({ip}:{port}) — 不是合法域名"
+    if not ip:
+        return row, None  # 无 IP 的候选无法实连验证,放行(Checker 仍会复检)
+    try:
+        socket.inet_aton(ip)
+    except Exception:
+        return row, None  # IP 列不是 IPv4 字面量,放行
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.set_alpn_protocols(['h2', 'http/1.1'])
+    try:
+        raw = socket.create_connection((ip, port), timeout=6)
+    except socket.timeout:
+        return row, f"{dom} ({ip}:{port}) — 连接超时"
+    except OSError as e:
+        return row, f"{dom} ({ip}:{port}) — 连不上: {e.strerror or e}"
+    try:
+        with ctx.wrap_socket(raw, server_hostname=dom) as s:
+            if s.version() != 'TLSv1.3':
+                return row, f"{dom} ({ip}:{port}) — 该 IP 上 TLS 版本为 {s.version()},非 1.3"
+            if s.selected_alpn_protocol() != 'h2':
+                return row, f"{dom} ({ip}:{port}) — 该 IP 上 ALPN 为 {s.selected_alpn_protocol()},非 h2"
+            cert = s.getpeercert()
+        sans = [v for k, v in cert.get('subjectAltName', ()) if k == 'DNS']
+        cn = ''
+        for rdn in cert.get('subject', ()):
+            for k, v in rdn:
+                if k == 'commonName':
+                    cn = v
+        if not san_match(sans, cn, dom):
+            return row, f"{dom} ({ip}:{port}) — 该 IP 出示的证书不含此域名(只是挂在别人证书上)"
+    except ssl.SSLCertVerificationError as e:
+        return row, f"{dom} ({ip}:{port}) — 证书链校验失败: {e.verify_message}"
+    except (ssl.SSLError, socket.timeout, OSError) as e:
+        return row, f"{dom} ({ip}:{port}) — TLS 握手失败: {e}"
+    return row, None
+
+with ThreadPoolExecutor(max_workers=24) as ex:
+    results = list(ex.map(check, data))
+passed = [r for r, why in results if why is None]
+rejected = [why for r, why in results if why is not None]
+with open(dst, 'w', newline='', encoding='utf-8') as f:
+    w = csv.writer(f); w.writerow(header); w.writerows(passed)
+with open(rejf, 'w', encoding='utf-8') as f:
+    for line in rejected:
+        f.write(line + '\n')
+with open(statf, 'w', encoding='utf-8') as f:
+    f.write(f"实连验证: 通过 {len(passed)} 个,剔除 {len(rejected)} 个(通配符/同IP同SNI不符,明细见 rejected.txt)\n")
+print(f"verify: {len(passed)} passed, {len(rejected)} rejected", file=sys.stderr)
+print(len(passed))
 PYEOF
 }
 
@@ -632,6 +718,26 @@ run_checker_batch() { # run_checker_batch <域名...>
     ( cd "$cdir" && "./$CHECKER_NAME" batch "$@" ) 2>&1 | filter_ad
 }
 
+run_verify_and_check() { # run_verify_and_check <rundir> ;VERIFY_SNI=1 时先实连验证,再跑 Checker
+    local rundir="$1" target_csv="$rundir/normalized.csv"
+    if [ "$VERIFY_SNI" = "1" ]; then
+        info "实连验证:逐个候选连回扫出的 IP、用候选域名作 SNI,验 TLS1.3 + H2 + 证书确实包含该域名"
+        info "(通配符域名直接剔除;只是挂在别人证书 SAN 上、该 IP 并不提供服务的也剔除)"
+        local vcnt total
+        vcnt=$(verify_candidates "$rundir") || vcnt=0
+        total=$(( $(wc -l < "$rundir/normalized.csv") - 1 ))
+        info "实连验证通过 $vcnt/$total 个,剔除明细见结果目录 rejected.txt"
+        if [ "$vcnt" -eq 0 ]; then
+            err "实连验证后没有候选剩下,结束。明细见 $rundir/rejected.txt"
+            return 1
+        fi
+        target_csv="$rundir/verified.csv"
+    fi
+    hr
+    info "深度检测:RealityChecker $(cur_version checker)(每 $CHUNK 个一片,绕开上游 15 秒批量计时)"
+    run_checker_csv "$target_csv" "$rundir"
+}
+
 # ---------- 结果汇总 ----------
 show_summary() { # show_summary <rundir> <target>
     local rundir="$1" target="$2"
@@ -643,9 +749,11 @@ show_summary() { # show_summary <rundir> <target>
         echo "时间: $(date '+%Y-%m-%d %H:%M:%S')"
         echo "工具: RealiTLScanner $(cur_version scanner) / RealityChecker $(cur_version checker)"
         echo "候选域名: $total 个,适合做 Reality 目标: $suit 个"
+        [ -f "$rundir/verify_stats.txt" ] && cat "$rundir/verify_stats.txt"
     } > "$rundir/summary.txt"
     hr
     ok "完成:候选 $total 个,其中适合做 Reality 目标的 $suit 个"
+    [ -f "$rundir/verify_stats.txt" ] && info "$(cat "$rundir/verify_stats.txt")"
     if [ "$suit" -gt 0 ]; then
         info "推荐域名(按检测通过顺序,越靠前越早通过全部硬性条件):"
         python3 - "$rundir/normalized.csv" "$rundir/suitable.txt" <<'PYEOF'
@@ -673,7 +781,7 @@ PYEOF
         warn "或在菜单 3 用已保存的 normalized.csv 单独重跑检测。完整报告见结果目录。"
     fi
     info "结果目录: $rundir"
-    info "  scan.csv 原始扫描 | normalized.csv 归一化候选 | report_*.txt 检测报告 | suitable.txt 推荐清单"
+    info "  scan.csv 原始扫描 | normalized.csv 归一化候选 | verified.csv 实连验证通过 | rejected.txt 剔除明细 | report_*.txt 检测报告 | suitable.txt 推荐清单"
     hr
 }
 
@@ -720,9 +828,7 @@ do_pipeline() { # do_pipeline <target> [扫描秒数]
         head -n $((MAX_DOMAINS + 1)) "$rundir/normalized.csv" > "$rundir/normalized.head.csv"
         mv "$rundir/normalized.head.csv" "$rundir/normalized.csv"
     fi
-    hr
-    info "第 2 步:RealityChecker $(cur_version checker) 深度检测(每 $CHUNK 个一片,绕开上游 15 秒批量计时)"
-    run_checker_csv "$rundir/normalized.csv" "$rundir"
+    run_verify_and_check "$rundir" || return 1
     show_summary "$rundir" "$target"
 }
 
@@ -742,7 +848,7 @@ do_check_csv() { # do_check_csv <csv文件> ;原始/归一化都收
         head -n $((MAX_DOMAINS + 1)) "$rundir/normalized.csv" > "$rundir/n.csv"
         mv "$rundir/n.csv" "$rundir/normalized.csv"
     fi
-    run_checker_csv "$rundir/normalized.csv" "$rundir"
+    run_verify_and_check "$rundir" || return 1
     show_summary "$rundir" "CSV:$f"
 }
 
@@ -903,11 +1009,18 @@ menu_settings() {
         printf '  4) 单 IP 扫描时长 SCAN_SECONDS=%ss\n' "$SCAN_SECONDS"
         printf '  5) 检测分片大小 CHUNK=%s\n' "$CHUNK"
         printf '  6) 单次最多检测域名 MAX_DOMAINS=%s\n' "$MAX_DOMAINS"
+        printf '  7) 同IP同SNI实连验证 VERIFY_SNI=%s (1=开:剔除通配符与证书不符域名 / 0=关)\n' "$VERIFY_SNI"
         printf '  0) 返回\n'
         printf '选要改的项: '
         local c v; read -r c
         case "$c" in
             0) return ;;
+            7)
+                printf '新值(1=开 / 0=关): '; read -r v
+                case "$v" in
+                    0|1) VERIFY_SNI=$v; save_config; ok "已保存" ;;
+                    *) warn "只能填 0 或 1" ;;
+                esac ;;
             1|2|3|4|5|6)
                 printf '新值: '; read -r v
                 printf '%s' "$v" | grep -Eq '^[0-9]+$' || { warn "必须是正整数"; continue; }
